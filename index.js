@@ -2,7 +2,7 @@
 
 /* ===== Runtime 01: configuration, settings, and shared utilities ===== */
 const EXT = 'novelGeneration';
-const VERSION = '0.9.0';
+const VERSION = '0.9.1';
 
 const SIZES = {
   portrait: [832, 1216, 'Vertical / Portrait'],
@@ -341,7 +341,7 @@ function settingsHtml() {
 
   const features = `<div class="ng-feature-actions">
       <button class="menu_button ng-feature-open" data-feature="vibe" type="button"><i class="fa-solid fa-wand-magic-sparkles"></i><span><strong>Vibe Transfer</strong><small>Native NAI arrays + proxy fallback schemas</small></span></button>
-      <button class="menu_button ng-feature-open" data-feature="precise" type="button"><i class="fa-solid fa-id-card-clip"></i><span><strong>Precise Reference</strong><small>Character / style + strength + fidelity</small></span></button>
+      <button class="menu_button ng-feature-open" data-feature="precise" type="button"><i class="fa-solid fa-id-card-clip"></i><span><strong>Precise Reference</strong><small>Character / style / outfit + strength</small></span></button>
       <button class="menu_button ng-feature-open" data-feature="edit" type="button"><i class="fa-solid fa-paintbrush"></i><span><strong>Inpaint / Image-to-Image</strong><small>Paint the area to regenerate directly on a mask canvas</small></span></button>
       <button class="menu_button ng-feature-open" data-feature="upscale" type="button"><i class="fa-solid fa-up-right-and-down-left-from-center"></i><span><strong>Upscale / Enhance</strong><small>2× / 4K provider attempt with img2img fallback</small></span></button>
     </div>`;
@@ -449,7 +449,7 @@ function bindSettings() {
   bind('ng-format', el => s.responseFormat = el.value, 'change');
   bind('ng-compat', el => s.compatibility = el.value, 'change');
   bind('ng-route', el => s.routeMode = el.value, 'change');
-  bind('ng-model', el => { s.model = el.value; refreshReferenceLocks(); ngSyncStudioConnection(); }, 'change');
+  bind('ng-model', el => { s.model = el.value; refreshReferenceLocks(); if (studio?.precise?.length) renderRefs('precise'); ngSyncStudioConnection(); }, 'change');
   bind('ng-timeout', el => s.timeoutMs = +el.value || 120000);
   bind('ng-steps', el => s.image.steps = +el.value || 28);
   bind('ng-guidance', el => s.image.guidance = +el.value || 5);
@@ -805,6 +805,42 @@ function ngIsNai5Model(model = settings().model) {
   return /(?:nai(?:[-_ .]*diffusion)?|novelai)[-_ .]*v?5(?:[^0-9]|$)/i.test(String(model || ''));
 }
 
+// NAI generation of a model id: '5', '4.5', '4', '3' or ''. Understands both the
+// official ids (nai-diffusion-4-5-full) and the short provider ids RVL [MOON]
+// uses (nai-4.5-full, nai-5-medium).
+function ngNaiVersion(model = settings().model) {
+  const match = String(model || '').match(/(?:^|[^a-z0-9])(?:nai(?:[-_ .]*diffusion)?|novelai)[-_ .]*v?(\d)(?:[-_.](\d)(?![0-9]))?(?![0-9])/i);
+  if (!match) return '';
+  return match[2] ? `${match[1]}.${match[2]}` : match[1];
+}
+
+function ngNaiIsMedium(model = settings().model) {
+  return /(?:^|[-_ .])medium(?:[-_ .\]]|$)/i.test(String(model || ''));
+}
+
+// Precise Reference (NAI Director Reference): V4.5 Full/Curated and V5
+// Full/Curated. NAI does not offer it on V5 Full Medium.
+function ngPreciseSupport(model = settings().model) {
+  const version = ngNaiVersion(model);
+  if (version === '4.5') return { ok: true, v5: false, maxStrength: 1 };
+  if (version === '5' && ngNaiIsMedium(model)) {
+    return { ok: false, v5: true, maxStrength: 5, reason: 'Precise Reference is not available on NAI 5 Medium. Select NAI 5 Full or NAI 5 Curated.' };
+  }
+  if (version === '5') return { ok: true, v5: true, maxStrength: 5 };
+  return { ok: false, v5: false, maxStrength: 1, reason: 'Precise Reference requires NAI 4.5 or NAI 5 (Full or Curated).' };
+}
+
+// NAI caption for one precise reference. V5 adds Outfit ("costume") and the
+// "Prefer same outfit" switch on Character and Character + Style.
+function ngPreciseCaption(ref, v5) {
+  const type = String(ref?.type || 'character');
+  const sameOutfit = ref?.sameOutfit !== false;
+  if (type === 'outfit') return 'costume';
+  if (type === 'style') return 'style';
+  if (type === 'character&style') return v5 && !sameOutfit ? 'character&style_anyoutfit' : 'character&style';
+  return v5 && sameOutfit ? 'character_mainoutfit' : 'character';
+}
+
 function ngNewSeed(previous) {
   let value = 100000 + ngGenerationSeed(-1) % 900000;
   if (value === Number(previous)) value = value === 999999 ? 100000 : value + 1;
@@ -910,6 +946,8 @@ function ngBindStudioDesign() {
     settings().model = event.currentTarget.value;
     const drawer = document.getElementById('ng-model');
     if (drawer) drawer.value = settings().model;
+    // Precise Reference controls differ between NAI 4.5 and NAI 5.
+    if (studio?.precise?.length) renderRefs('precise'); else refreshReferenceLocks();
     ngSyncStudioConnection();
     save();
   });
@@ -1418,20 +1456,25 @@ function bindStudio() {
     renderCharacters();
   });
   document.getElementById('ng-vibe-file')?.addEventListener('change', async event => {
+    // currentTarget is null after the await; keep the input to reset it.
+    const input = event.currentTarget;
     if (studio.precise.length) return toast('warning', 'Precise Reference is active. Remove it before using Vibe Transfer.');
-    await addRefs(event.currentTarget.files, 'vibe');
-    event.currentTarget.value = '';
+    await addRefs(input.files, 'vibe');
+    input.value = '';
   });
   document.getElementById('ng-precise-file')?.addEventListener('change', async event => {
+    // currentTarget is null after the await; keep the input to reset it.
+    const input = event.currentTarget;
     if (studio.vibes.length) return toast('warning', 'Vibe Transfer is active. Remove it before using Precise Reference.');
-    await addRefs(event.currentTarget.files, 'precise');
-    event.currentTarget.value = '';
+    await addRefs(input.files, 'precise');
+    input.value = '';
   });
   document.getElementById('ng-vibe-normalize')?.addEventListener('click', normalizeVibes);
   document.getElementById('ng-source-file')?.addEventListener('change', async event => {
-    const ref = await readRef(event.currentTarget.files?.[0]);
+    const input = event.currentTarget;
+    const ref = await readRef(input.files?.[0]);
     if (ref) setStudioSource(ref);
-    event.currentTarget.value = '';
+    input.value = '';
   });
 
   [['ng-strength', 'strength'], ['ng-noise', 'noise']].forEach(([id, key]) => {
@@ -1550,13 +1593,16 @@ function refreshReferenceLocks() {
   if (!studio) return;
   const vibeInput = document.getElementById('ng-vibe-file');
   const preciseInput = document.getElementById('ng-precise-file');
-  const preciseModel = /4[-_. ]?5/i.test(String(settings().model));
+  const preciseSupport = ngPreciseSupport();
+  const preciseModel = preciseSupport.ok;
   if (vibeInput) vibeInput.disabled = studio.precise.length > 0;
   if (preciseInput) preciseInput.disabled = studio.vibes.length > 0 || !preciseModel;
   const vibeNote = document.getElementById('ng-vibe-lock');
   const preciseNote = document.getElementById('ng-precise-lock');
   if (vibeNote) vibeNote.textContent = studio.precise.length ? 'Disabled while Precise Reference is active.' : 'V4/V4.5 uses native reference_image_multiple arrays when the proxy accepts them.';
-  if (preciseNote) preciseNote.textContent = !preciseModel ? 'Precise Reference requires NAI V4.5. Select a V4.5 model; NAI V5 does not support this feature.' : studio.vibes.length ? 'Disabled while Vibe Transfer is active.' : 'V4.5 Director Reference uses Character / Style / Character & Style plus Strength and Fidelity. The provider must forward these fields.';
+  if (preciseNote) preciseNote.textContent = !preciseModel ? preciseSupport.reason : studio.vibes.length ? 'Disabled while Vibe Transfer is active.' : preciseSupport.v5
+    ? 'NAI 5 Precise Reference: Character, Style, Character + Style or Outfit, Strength up to 5 and Prefer same outfit. Each reference costs extra on NovelAI. The provider must forward these fields.'
+    : 'NAI 4.5 Precise Reference: Character, Style or Character + Style, plus Strength and Fidelity. The provider must forward these fields.';
 }
 
 function renderRefs(kind) {
@@ -1568,7 +1614,7 @@ function renderRefs(kind) {
     refreshReferenceLocks();
     return;
   }
-  container.innerHTML = list.map((ref, index) => `<article class="ng-reference-card"><img src="${attr(ref.url)}"><div class="ng-reference-controls"><div class="ng-reference-head"><strong>${esc(ref.name)}</strong><button class="menu_button ng-ref-delete" data-i="${index}" type="button"><i class="fa-solid fa-trash"></i></button></div>${kind === 'precise' ? field('Type', `<select class="text_pole ng-ref-type" data-i="${index}"><option value="character">Character</option><option value="style">Style</option><option value="character&style">Character + Style</option></select>`) : ''}${refRange(index, 'strength', 'Strength', ref.strength)}${kind === 'vibe' ? refRange(index, 'information', 'Information Extracted', ref.information) : refRange(index, 'fidelity', 'Fidelity', ref.fidelity)}</div></article>`).join('');
+  container.innerHTML = list.map((ref, index) => `<article class="ng-reference-card"><img src="${attr(ref.url)}"><div class="ng-reference-controls"><div class="ng-reference-head"><strong>${esc(ref.name)}</strong><button class="menu_button ng-ref-delete" data-i="${index}" type="button"><i class="fa-solid fa-trash"></i></button></div>${kind === 'precise' ? ngPreciseControls(ref, index) : `${refRange(index, 'strength', 'Strength', ref.strength)}${refRange(index, 'information', 'Information Extracted', ref.information)}`}</div></article>`).join('');
   container.querySelectorAll('.ng-ref-delete').forEach(btn => btn.addEventListener('click', () => {
     list.splice(+btn.dataset.i, 1);
     renderRefs(kind);
@@ -1576,8 +1622,11 @@ function renderRefs(kind) {
   }));
   container.querySelectorAll('.ng-ref-type').forEach(select => {
     select.value = list[+select.dataset.i].type;
-    select.addEventListener('change', () => { list[+select.dataset.i].type = select.value; });
+    select.addEventListener('change', () => { list[+select.dataset.i].type = select.value; renderRefs(kind); });
   });
+  container.querySelectorAll('.ng-ref-same-outfit input').forEach(input => input.addEventListener('change', () => {
+    list[+input.dataset.i].sameOutfit = input.checked;
+  }));
   container.querySelectorAll('[data-ref-key]').forEach(input => input.addEventListener('input', () => {
     list[+input.dataset.i][input.dataset.refKey] = +input.value;
     const output = input.closest('.ng-range-row')?.querySelector('output');
@@ -1586,8 +1635,22 @@ function renderRefs(kind) {
   refreshReferenceLocks();
 }
 
-function refRange(index, key, label, value) {
-  return `<label class="ng-range-row"><span>${label} <output>${Number(value).toFixed(2)}</output></span><input data-i="${index}" data-ref-key="${key}" type="range" min="0" max="1" step=".01" value="${value}"></label>`;
+function refRange(index, key, label, value, max = 1) {
+  return `<label class="ng-range-row"><span>${label} <output>${Number(value).toFixed(2)}</output></span><input data-i="${index}" data-ref-key="${key}" type="range" min="0" max="${max}" step=".01" value="${value}"></label>`;
+}
+
+function ngPreciseControls(ref, index) {
+  const support = ngPreciseSupport();
+  const v5 = support.v5;
+  const type = ref.type || 'character';
+  const outfitOption = v5 || type === 'outfit' ? `<option value="outfit">Outfit${v5 ? '' : ' (NAI 5 only)'}</option>` : '';
+  const typeField = field('Type', `<select class="text_pole ng-ref-type" data-i="${index}"><option value="character">Character</option><option value="style">Style</option><option value="character&style">Character + Style</option>${outfitOption}</select>`);
+  const sameOutfit = v5 && /^character/.test(type)
+    ? `<label class="checkbox_label ng-ref-same-outfit"><input type="checkbox" data-i="${index}" ${ref.sameOutfit !== false ? 'checked' : ''}><span>Prefer same outfit</span></label>`
+    : '';
+  const strength = refRange(index, 'strength', 'Strength', Math.min(support.maxStrength, Number(ref.strength) || 0), support.maxStrength);
+  const fidelity = v5 ? '' : refRange(index, 'fidelity', 'Fidelity', ref.fidelity ?? 1);
+  return typeField + sameOutfit + strength + fidelity;
 }
 
 function renderCharacters() {
@@ -1775,16 +1838,24 @@ async function ngPrepareInputImage(ref, kind, width, height, signal) {
     const ratio = image.naturalWidth / image.naturalHeight;
     [width, height] = ratio > 1.2 ? [1536, 1024] : ratio < 1 / 1.2 ? [1024, 1536] : [1472, 1472];
   }
+  if (kind === 'precise-v5') [width, height] = ngV5ReferenceBucket(image.naturalWidth, image.naturalHeight);
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
   const context = canvas.getContext('2d');
   if (!context) throw new Error('The browser cannot prepare input images.');
   if (kind === 'mask' || kind === 'precise') {
-    context.fillStyle = kind === 'mask' ? '#000000' : '#ffffff';
+    // NovelAI pads V4.5 references onto black, like its own web client.
+    context.fillStyle = '#000000';
     context.fillRect(0, 0, width, height);
   }
-  if (kind === 'precise') {
+  if (kind === 'precise-v5') {
+    // V5 references fill a ~1 megapixel bucket, cropped from the centre.
+    const scale = Math.max(width / image.naturalWidth, height / image.naturalHeight);
+    const drawWidth = image.naturalWidth * scale;
+    const drawHeight = image.naturalHeight * scale;
+    context.drawImage(image, (width - drawWidth) / 2, (height - drawHeight) / 2, drawWidth, drawHeight);
+  } else if (kind === 'precise') {
     const scale = Math.min(width / image.naturalWidth, height / image.naturalHeight);
     const drawWidth = image.naturalWidth * scale;
     const drawHeight = image.naturalHeight * scale;
@@ -1801,12 +1872,30 @@ async function ngPrepareInputImage(ref, kind, width, height, signal) {
   return prepared;
 }
 
+// NAI V5 reference buckets: sides in steps of 64 (256-4096), about one
+// megapixel, picked by the closest aspect ratio.
+function ngV5ReferenceBucket(sourceWidth, sourceHeight) {
+  const target = Math.log((Number(sourceWidth) || 1) / (Number(sourceHeight) || 1));
+  let best = [1024, 1024];
+  let bestDistance = Infinity;
+  for (let long = 1024; long <= 4096; long += 64) {
+    const short = Math.floor(1024 * 1024 / long / 64) * 64;
+    if (short < 256) continue;
+    for (const size of [[short, long], [long, short]]) {
+      const distance = Math.abs(Math.log(size[0] / size[1]) - target);
+      if (distance < bestDistance) { bestDistance = distance; best = size; }
+    }
+  }
+  return best;
+}
+
 async function ngPrepareAdvancedImages(state, signal) {
   const prepared = { ...state };
   if (state.precise?.length) {
     prepared.precise = [];
+    const preciseKind = ngPreciseSupport().v5 ? 'precise-v5' : 'precise';
     for (const ref of state.precise) {
-      const image = await ngPrepareInputImage(ref, 'precise', 0, 0, signal);
+      const image = await ngPrepareInputImage(ref, preciseKind, 0, 0, signal);
       // Controls remain live even when the prepared pixels are cached.
       prepared.precise.push({ ...ref, url: image.url, base64: image.base64 });
     }
@@ -1886,11 +1975,14 @@ function genericReferenceFields(state) {
     }));
   }
   if (state.precise?.length) {
-    fields.precise_reference = state.precise.map(ref => ({
+    const support = ngPreciseSupport();
+    fields.precise_reference = state.precise.map(ref => cleanObject({
       image: imageValue(ref),
       type: ref.type || 'character',
-      strength: Number(ref.strength),
-      fidelity: Number(ref.fidelity),
+      caption: ngPreciseCaption(ref, support.v5),
+      prefer_same_outfit: support.v5 && /^character/.test(ref.type || 'character') ? ref.sameOutfit !== false : undefined,
+      strength: Math.max(0, Math.min(support.maxStrength, Number(ref.strength) || 0)),
+      fidelity: support.v5 ? undefined : Number(ref.fidelity ?? 1),
     }));
   }
   return fields;
@@ -1971,9 +2063,10 @@ function naiParameters(state) {
   const charCaptions = naiCharacterCaptions(state);
   const negative = state.negative?.trim() || '';
   const selectedModel = String(settings().model || '');
-  const isV5 = /nai-diffusion-5(?:-|$)/i.test(selectedModel);
-  const isV45 = /nai-diffusion-4-5(?:-|$)/i.test(selectedModel);
-  const isV4 = /nai-diffusion-4(?:-|$)/i.test(selectedModel);
+  const naiVersion = ngNaiVersion(selectedModel);
+  const isV5 = naiVersion === '5';
+  const isV45 = naiVersion === '4.5';
+  const isV4 = naiVersion === '4' || isV45;
   const seed = Number(state.seed);
   const characterPrompts = (state.characters || [])
     .filter(item => item.prompt?.trim())
@@ -2309,8 +2402,8 @@ async function generateState(state, label = 'Generating…') {
   if (state.vibes?.length && state.precise?.length) {
     throw new Error('NovelAI V4.5 does not allow Vibe Transfer and Precise Reference at the same time. Remove one reference type.');
   }
-  if (state.precise?.length && !/4[-_. ]?5/i.test(String(s.model))) {
-    throw new Error('Precise Reference requires a NovelAI V4.5 model.');
+  if (state.precise?.length && !ngPreciseSupport(s.model).ok) {
+    throw new Error(ngPreciseSupport(s.model).reason);
   }
   if (state.editMode === 'inpaint' && state.source && !state.mask) updateMaskFromCanvas();
   if (state.editMode === 'inpaint' && state.source && !state.mask) throw new Error('Paint an inpaint mask before generating.');
@@ -2656,7 +2749,7 @@ function ngRenderCapabilities() {
     + `Provider: ${esc(ngCapabilityLabel(ngProviderCaps.wrapper))}<br>`
     + `NovelAI native generate: ${esc(ngAdvancedCapabilityLabel(ngProviderCaps.nativeGenerate, ngProviderCaps.nativeGenerateTested))}<br>`
     + `V4/V4.5 vibe encoder: ${esc(ngAdvancedCapabilityLabel(ngProviderCaps.encodeVibe, ngProviderCaps.encodeVibeTested))}`
-    + '<br><small>Route discovery does not verify Inpaint or Precise Reference. Precise Reference requires V4.5 and a provider that forwards Director Reference fields.</small>'
+    + '<br><small>Route discovery does not verify Inpaint or Precise Reference. Precise Reference requires NAI 4.5 or NAI 5 Full/Curated and a provider that forwards Director Reference fields.</small>'
     + (ngProviderCaps.checkedAt ? `<br><small>Checked ${esc(new Date(ngProviderCaps.checkedAt).toLocaleTimeString())}</small>` : '');
   box.classList.toggle('is-ok', (ngProviderCaps.wrapper === 'supported' || ngProviderCaps.wrapper === 'direct') && (ngProviderCaps.nativeGenerate === 'supported' || ngProviderCaps.encodeVibe === 'supported'));
   return true;
@@ -2854,7 +2947,13 @@ async function connectAndLoadModels() {
 
 function ngCanonicalNativeModel(model, action = 'generate') {
   const raw = String(model || 'nai-diffusion-4-5-full');
-  const matched = raw.match(/nai-diffusion-[a-z0-9-]+/i)?.[0] || raw.replace(/^\[[^\]]+\]/, '');
+  let matched = raw.match(/nai-diffusion-[a-z0-9-]+/i)?.[0]?.replace(/-+$/, '');
+  if (!matched) {
+    // Short provider ids such as [MOON]-nai-5-medium-[0.36].
+    const version = ngNaiVersion(raw);
+    const variant = /curated/i.test(raw) ? '-curated' : ngNaiIsMedium(raw) ? '-full-medium' : /full/i.test(raw) ? '-full' : '';
+    matched = version ? `nai-diffusion-${version.replace('.', '-')}${version === '3' ? '' : variant}` : raw.replace(/^\[[^\]]+\]/, '');
+  }
   if (action === 'infill' && !/-inpainting$/i.test(matched)) return `${matched}-inpainting`;
   return matched;
 }
@@ -2868,12 +2967,15 @@ function ngNativeReferenceFields(state) {
   }
   if (state.precise?.length) {
     fields.director_reference_images = state.precise.map(imageValue);
+    const support = ngPreciseSupport();
     fields.director_reference_descriptions = state.precise.map(ref => ({
-      caption: { base_caption: ref.type || 'character', char_captions: [] },
+      caption: { base_caption: ngPreciseCaption(ref, support.v5), char_captions: [] },
       legacy_uc: false,
     }));
-    fields.director_reference_strength_values = state.precise.map(ref => Number(ref.strength));
-    fields.director_reference_secondary_strength_values = state.precise.map(ref => Math.max(0, Math.min(1, 1 - Number(ref.fidelity))));
+    // V4.5 strength tops out at 1; V5 accepts up to 5.
+    fields.director_reference_strength_values = state.precise.map(ref => Math.max(0, Math.min(support.maxStrength, Number(ref.strength) || 0)));
+    // Fidelity is a V4.5 control (sent inverted). V5 has none and expects 0.
+    fields.director_reference_secondary_strength_values = state.precise.map(ref => support.v5 ? 0 : Math.max(0, Math.min(1, 1 - Number(ref.fidelity ?? 1))));
     fields.director_reference_information_extracted = state.precise.map(() => 1);
   }
   return fields;
@@ -3249,7 +3351,8 @@ async function generateState(state, label = 'Generating…') {
   if (!ngIsNaiImageModel(s.model)) throw new Error('Select a NAI image model first.');
   if (!state.prompt?.trim()) throw new Error('Enter a prompt first.');
   if (state.vibes?.length && state.precise?.length) throw new Error('NovelAI V4.5 does not allow Vibe Transfer and Precise Reference at the same time. Remove one reference type.');
-  if (state.precise?.length && !/4[-_. ]?5/i.test(String(s.model))) throw new Error('Precise Reference requires a NovelAI V4.5 model.');
+  if (state.precise?.length && !ngPreciseSupport(s.model).ok) throw new Error(ngPreciseSupport(s.model).reason);
+  if (state.precise?.some(ref => ref.type === 'outfit') && !ngPreciseSupport(s.model).v5) throw new Error('Outfit reference needs NAI 5 Full or Curated. Change the reference type or select an NAI 5 model.');
   if (state.editMode === 'inpaint' && state.source && !state.mask) updateMaskFromCanvas();
   if (state.editMode === 'inpaint' && state.source && !state.mask) throw new Error('Paint an inpaint mask before generating.');
   if (state.editMode === 'inpaint' && !state.source) throw new Error('Choose a source image before inpainting.');
@@ -5467,7 +5570,13 @@ requestCandidates = function (state) {
   }
 
   var candidates = ngV056BaseRequestCandidates(state);
-  var nested = candidates.find(function (candidate) { return candidate.name === 'openai-with-nai-parameters'; });
+  // RVL channels with their own one-request format already carry the
+  // character captions in their NAI parameters (built in chatPayloadFrom or
+  // in the DZ payload). Keep them as one request.
+  if (ngCharacterPromptsBuiltIn(candidates)) return candidates;
+  // The runtime 09 builder renamed this candidate to openai-with-full-nai-json;
+  // finding it only by the old name made every character prompt fail.
+  var nested = candidates.find(function (candidate) { return candidate.payload?.parameters?.v4_prompt?.caption?.char_captions?.length; });
   if (!nested?.payload?.parameters?.v4_prompt?.caption?.char_captions?.length) {
     throw new Error('Character Prompts could not be encoded into the NovelAI V4/V4.5 structured prompt payload.');
   }
@@ -5489,6 +5598,10 @@ requestCandidates = function (state) {
     { name: 'nai-native-envelope-character-prompts', payload: nativePayload },
   ];
 };
+
+function ngCharacterPromptsBuiltIn(candidates) {
+  return candidates.length === 1 && /^rvl-shop-(?:nai-native-chat|dz-chat)$/.test(candidates[0].name);
+}
 
 function ngV056SetVersionLabels() {
   document.querySelectorAll('#ng-settings .ng-version').forEach(function (node) { node.textContent = 'v' + NG_V056_RELEASE; });
@@ -5642,6 +5755,7 @@ var ngConsolidatedBaseRequestCandidates = requestCandidates;
 requestCandidates = function (state) {
   if (!ngV056HasCharacterPrompts(state)) return ngConsolidatedBaseRequestCandidates(state);
   const candidates = ngConsolidatedBaseRequestCandidates(state);
+  if (ngCharacterPromptsBuiltIn(candidates)) return candidates;
   const nested = candidates.find(function (candidate) {
     return candidate.name === 'openai-with-nai-parameters-character-prompts'
       || candidate.name === 'openai-with-nai-parameters';
@@ -6896,8 +7010,9 @@ ngV055InjectAiHelper = function () {
     root.dataset.bound = 'true';
 
     byId('ng-inline-image-file')?.addEventListener('change', async event => {
-      await setImageFile(event.currentTarget.files?.[0]);
-      event.currentTarget.value = '';
+      const input = event.currentTarget;
+      await setImageFile(input.files?.[0]);
+      input.value = '';
     });
     byId('ng-inline-image-remove')?.addEventListener('click', removeImage);
     byId('ng-inline-image-analyze')?.addEventListener('click', analyzeImage);

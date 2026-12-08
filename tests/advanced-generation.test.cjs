@@ -33,7 +33,7 @@ function runtime(fetchImpl) {
     settings, ngProbeAdvancedEndpoint, ngProbeAdvancedCapabilities,
     ngCapabilitiesCurrent, ngAdvancedCapabilityLabel, ngGenerationSeed,
     generateState, postGeneration, ngBuildNativeEnvelope, requestCandidates,
-    modelIds, ngModelLabel, ngIsNaiImageModel, ngIsNai5Model, ngNewSeed, ngComposeVisualStyle,
+    modelIds, ngModelLabel, ngIsNaiImageModel, ngIsNai5Model, ngNaiVersion, ngCanonicalNativeModel, ngV5ReferenceBucket, ngNewSeed, ngComposeVisualStyle,
     ngProviderFetch, ngFetchModels, ngPngGenerationMetadata, ngStartConstantGeneration, ngStopConstantGeneration,
     constantActive: () => Boolean(ngConstantGeneration),
     advanceClock: globalThis.__advanceClock,
@@ -125,11 +125,89 @@ test('native probes never construct duplicate v1 path segments', async () => {
   assert.ok(urls.every(url => !url.includes('/v1/v1/')));
 });
 
-test('V5 Precise Reference is rejected before a provider request', async () => {
+test('V5 Medium Precise Reference and V4.5 Outfit are rejected before a provider request', async () => {
   let calls = 0;
   const api = runtime(async () => { calls++; throw new Error('unexpected request'); });
-  await assert.rejects(api.generateState(state({ precise: [{ base64: 'image' }] })), /V4\.5/);
+  api.settings().model = '[MOON]-nai-5-medium-[0.36]';
+  await assert.rejects(api.generateState(state({ precise: [{ base64: 'image' }] })), /NAI 5 Medium/);
+  api.settings().model = '[MOON]-nai-4.5-full-[0.45]';
+  await assert.rejects(api.generateState(state({ precise: [{ base64: 'image', type: 'outfit' }] })), /Outfit reference needs NAI 5/);
+  api.settings().model = 'nai-diffusion-3';
+  await assert.rejects(api.generateState(state({ precise: [{ base64: 'image' }] })), /4\.5 or NAI 5/);
   assert.equal(calls, 0);
+});
+
+test('short provider model ids map to their NAI generation', () => {
+  const api = runtime(async () => { throw new Error('unexpected request'); });
+  assert.equal(api.ngNaiVersion('[MOON]-nai-4.5-full-[0.45]'), '4.5');
+  assert.equal(api.ngNaiVersion('[MOON]-nai-5-medium-[0.36]'), '5');
+  assert.equal(api.ngNaiVersion('[MOON]-nai-5-full-[0.53]'), '5');
+  assert.equal(api.ngNaiVersion('[DM]-nai-diffusion-4-5-full-[0.1]'), '4.5');
+  assert.equal(api.ngNaiVersion('[X]-nai-diffusion-5-full-[0.21]'), '5');
+  assert.equal(api.ngNaiVersion('nai-diffusion-4-curated-preview'), '4');
+  assert.equal(api.ngCanonicalNativeModel('[MOON]-nai-4.5-full-[0.45]'), 'nai-diffusion-4-5-full');
+  assert.equal(api.ngCanonicalNativeModel('[MOON]-nai-5-medium-[0.36]'), 'nai-diffusion-5-full-medium');
+  assert.equal(api.ngCanonicalNativeModel('[MOON]-nai-5-curated-[0.45]'), 'nai-diffusion-5-curated');
+  assert.equal(api.ngCanonicalNativeModel('[DM]-nai-diffusion-5-full-[0.46]'), 'nai-diffusion-5-full');
+});
+
+test('character prompts reach v4_prompt char_captions on RVL [MOON] and native channels', async () => {
+  const characters = [{ prompt: '1girl, red hair', position: 'left' }, { prompt: '1boy', position: 'auto' }];
+  for (const model of ['[MOON]-nai-4.5-full-[0.45]', '[MOON]-nai-5-full-[0.53]', '[DM]-nai-diffusion-5-full-[0.46]', 'nai-diffusion-4-5-full']) {
+    const bodies = [];
+    const api = runtime(async (url, options) => {
+      if (!/generations|chat\/completions/.test(url)) return new Response('missing', { status: 404 });
+      bodies.push(JSON.parse(options.body));
+      return new Response(JSON.stringify({ data: [{ b64_json: 'iVBORw0KGgo=' }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    Object.assign(api.settings(), { baseUrl: 'https://shop.rvlconnect.com/v1', proxyBaseUrl: 'https://shop.rvlconnect.com/v1', model });
+    await api.generateState(state({ characters }));
+    assert.equal(bodies.length, 1, model);
+    const parameters = bodies[0].parameters;
+    assert.deepEqual(parameters.v4_prompt.caption.char_captions.map(item => item.char_caption), ['1girl, red hair', '1boy'], model);
+    assert.equal(parameters.v4_prompt.use_coords, true, model);
+    assert.equal(parameters.v4_negative_prompt.caption.char_captions.length, 2, model);
+    if (api.ngNaiVersion(model) === '5') {
+      assert.equal(parameters.params_version, 4, model);
+      assert.deepEqual(parameters.characterPrompts.map(item => item.prompt), ['1girl, red hair', '1boy'], model);
+    } else assert.equal(parameters.params_version, 3, model);
+  }
+});
+
+test('V5 Precise Reference sends outfit captions, strength up to 5 and no fidelity', async () => {
+  const bodies = [];
+  const api = runtime(async (url, options) => {
+    if (!/generations/.test(url)) return new Response('missing', { status: 404 });
+    bodies.push(JSON.parse(options.body));
+    return new Response(JSON.stringify({ data: [{ b64_json: 'iVBORw0KGgo=' }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+  Object.assign(api.settings(), { baseUrl: 'https://shop.rvlconnect.com/v1', proxyBaseUrl: 'https://shop.rvlconnect.com/v1', model: '[MOON]-nai-5-full-[0.53]' });
+  api.prepareWith(async value => value);
+  await api.generateState(state({ precise: [
+    { base64: 'a', type: 'character', strength: 2 },
+    { base64: 'b', type: 'character', strength: 9, sameOutfit: false },
+    { base64: 'c', type: 'character&style', strength: 1, sameOutfit: false },
+    { base64: 'd', type: 'character&style', strength: 1 },
+    { base64: 'e', type: 'style', strength: 1 },
+    { base64: 'f', type: 'outfit', strength: 4, fidelity: 0.2 },
+  ] }));
+  const parameters = bodies[0].parameters;
+  assert.deepEqual(parameters.director_reference_descriptions.map(item => item.caption.base_caption),
+    ['character_mainoutfit', 'character', 'character&style_anyoutfit', 'character&style', 'style', 'costume']);
+  assert.deepEqual(parameters.director_reference_strength_values, [2, 5, 1, 1, 1, 4]);
+  assert.deepEqual(parameters.director_reference_secondary_strength_values, [0, 0, 0, 0, 0, 0]);
+  assert.deepEqual(parameters.director_reference_images, ['a', 'b', 'c', 'd', 'e', 'f']);
+});
+
+test('V5 reference buckets stay near one megapixel in steps of 64', () => {
+  const api = runtime(async () => { throw new Error('unexpected request'); });
+  for (const [w, h] of [[1000, 1000], [832, 1216], [1920, 1080], [300, 3000]]) {
+    const [bw, bh] = api.ngV5ReferenceBucket(w, h);
+    assert.equal(bw % 64, 0); assert.equal(bh % 64, 0);
+    assert.ok(bw * bh <= 1024 * 1024 && bw * bh > 0.8 * 1024 * 1024, `${bw}x${bh}`);
+    assert.ok(Math.abs(Math.log((bw / bh) / (w / h))) < 0.12, `${w}x${h} -> ${bw}x${bh}`);
+  }
+  assert.deepEqual([...api.ngV5ReferenceBucket(1000, 1000)], [1024, 1024]);
 });
 
 test('Inpaint needs both a source and a nonempty mask', async () => {

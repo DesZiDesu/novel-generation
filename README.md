@@ -24,11 +24,19 @@ In SillyTavern open **Extensions → Install Extension** and paste:
 
 ### Updating without clearing browser data
 
-The current manifest loads `index.js?v=0.9.0` and `style.css?v=0.9.0`. Versioned asset URLs let Safari and other browsers request the new runtime and stylesheet while keeping existing cached files, cookies, API settings and prompt drafts. After updating the extension on `main`, reload the SillyTavern page normally to activate the new code. Clearing Safari cache or website data is unnecessary. Future releases must update the asset URL versions together with the manifest and runtime versions.
+The current manifest loads `index.js?v=0.9.1` and `style.css?v=0.9.1`. Versioned asset URLs let Safari and other browsers request the new runtime and stylesheet while keeping existing cached files, cookies, API settings and prompt drafts. After updating the extension on `main`, reload the SillyTavern page normally to activate the new code. Clearing Safari cache or website data is unnecessary. Future releases must update the asset URL versions together with the manifest and runtime versions.
 
 The cache regression test is `CHROMIUM_PATH=/usr/bin/chromium node tests/cached-update.cjs`, or `BROWSER=webkit node tests/cached-update.cjs`, against an isolated SillyTavern installation. It warms the browser's real HTTP cache with a 0.8.0 fixture, publishes the current manifest, then verifies the current Studio loads while old cached assets and saved state remain available. The fixture serves manifests without caching so the test isolates stale JavaScript/CSS; a host that also serves a stale manifest must update/revalidate that metadata.
 
 ## Current scope
+
+### 0.9.1 — character prompts fixed, NAI 5 Precise Reference
+
+- **Character prompts work again.** A later request builder renamed the NovelAI request that carries `v4_prompt.caption.char_captions`, while the character-prompt step still searched for the old name. Every generation with a character prompt stopped with *Character Prompts could not be encoded…* before any request. Character prompts now reach `v4_prompt` / `v4_negative_prompt` (and `characterPrompts` on NAI 5). RVL `[DM]` native and `[DZ]` channels keep their single request.
+- **Short provider model ids.** RVL `[MOON]` ids such as `nai-4.5-full`, `nai-5-full` and `nai-5-medium` are now recognised as NAI 4.5 / NAI 5 (parameter version, quality settings, canonical native model names).
+- **Precise Reference on NAI 5 Full and Curated.** NAI 5 adds the **Outfit** type (`costume`), a **Prefer same outfit** switch on Character and Character + Style (`character_mainoutfit` / `character&style_anyoutfit`), and Strength up to 5. NAI 5 has no Fidelity (sent as 0). NAI 5 references are cropped to NovelAI's one-megapixel buckets; NAI 4.5 references are padded on black, like NovelAI's own client. NAI 5 Medium does not offer Precise Reference and is refused before any request. NovelAI charges extra Anlas per reference.
+- **Uploads.** Picking the same file again in Vibe, Precise Reference or Source now works (the file input was never cleared).
+- **RVL `[MOON]` limitation (live test, 2026-12-08).** The `[MOON]` images bridge builds its own NovelAI request from the prompt and size only. A request carrying two character prompts and a Style reference returned an image whose NovelAI metadata showed empty `char_captions`, no director references, its own seed, 23 steps, scale 7 and its default negative prompt. Character prompts and Precise Reference therefore cannot work on `[MOON]` until RVL forwards `parameters`.
 
 ### 0.9.0 — formal monochrome redesign and RVL channel fixes
 
